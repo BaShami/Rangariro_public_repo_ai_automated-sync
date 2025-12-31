@@ -1,0 +1,114 @@
+name: Sync from Private (create PR)
+
+on:
+  workflow_dispatch:
+  repository_dispatch:
+    types: [sync_from_private]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout public repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout private repo (source)
+        uses: actions/checkout@v4
+        with:
+          repository: YOUR_ORG_OR_USER/YOUR_PRIVATE_REPO
+          ref: main
+          path: _source
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+
+      # --- Configure what is allowed to be published ---
+      - name: Build mirror content (ALLOW LIST)
+        run: |
+          set -e
+
+          rm -rf _mirror
+          mkdir -p _mirror
+
+          # ALLOW LIST EXAMPLES (edit these)
+          rsync -av --delete --prune-empty-dirs \
+            --include "/README.md" \
+            --include "/LICENSE" \
+            --include "/docs/***" \
+            --include "/src/***" \
+            --include "/package.json" \
+            --include "/pnpm-lock.yaml" \
+            --exclude "*" \
+            "_source/" "_mirror/"
+
+          # OPTIONAL: extra safety - remove common secret files
+          rm -f _mirror/.env _mirror/.env.* || true
+          rm -rf _mirror/node_modules || true
+
+      - name: Apply mirror into public repo working tree
+        run: |
+          set -e
+          # remove everything except .git and .github
+          find . -mindepth 1 -maxdepth 1 \
+            ! -name ".git" \
+            ! -name ".github" \
+            ! -name "_source" \
+            ! -name "_mirror" \
+            -exec rm -rf {} +
+
+          rsync -av --delete "_mirror/" "./"
+
+      - name: Create branch & commit
+        id: commit
+        run: |
+          set -e
+          BR="sync/$(date +%Y%m%d-%H%M%S)"
+          echo "branch=$BR" >> $GITHUB_OUTPUT
+          git checkout -b "$BR"
+
+          if git diff --quiet; then
+            echo "changed=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          git add -A
+          git commit -m "Sync from private: allowed paths only"
+          echo "changed=true" >> $GITHUB_OUTPUT
+
+      - name: Push branch
+        if: steps.commit.outputs.changed == 'true'
+        run: |
+          git push -u origin "${{ steps.commit.outputs.branch }}"
+
+      - name: Create PR
+        if: steps.commit.outputs.changed == 'true'
+        id: pr
+        uses: peter-evans/create-pull-request@v6
+        with:
+          branch: ${{ steps.commit.outputs.branch }}
+          title: "Publish sync (review + merge to release)"
+          body: |
+            This PR contains only allowed paths from the private repo.
+            Review the file changes, then merge to publish.
+          base: main
+          labels: publish-review
+
+      - name: Send webhook notification (Make / Slack / WhatsApp etc.)
+        if: steps.commit.outputs.changed == 'true'
+        env:
+          WEBHOOK_URL: ${{ secrets.SYNC_WEBHOOK_URL }}
+          PR_URL: ${{ steps.pr.outputs.pull-request-url }}
+          BRANCH: ${{ steps.commit.outputs.branch }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -e
+          # include a short diff summary
+          SUMMARY="$(git show --name-status --pretty=format: HEAD | tail -n +2 | sed 's/"/\\"/g' | head -n 200)"
+          curl -sS -X POST "$WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            -d "{\"event\":\"public_sync_pr_created\",\"repo\":\"$REPO\",\"branch\":\"$BRANCH\",\"pr_url\":\"$PR_URL\",\"summary\":\"$SUMMARY\"}"
